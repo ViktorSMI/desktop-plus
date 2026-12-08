@@ -57,7 +57,15 @@ export async function withGitExecutionEnvironment<T>(
         environment => operation({ ...hooksEnv, ...environment }),
         path,
         options?.isBackgroundTask ?? false,
-        { ...hooksEnv, ...options?.env },
+        {
+          ...hooksEnv,
+          // Preserve the private hooksPath and proxy settings installed above;
+          // only carry the explicit, origin-scoped account selection forward.
+          DESKTOP_REMOTE_ACCOUNT_LOGIN:
+            options?.env?.DESKTOP_REMOTE_ACCOUNT_LOGIN,
+          DESKTOP_REMOTE_ACCOUNT_ORIGIN:
+            options?.env?.DESKTOP_REMOTE_ACCOUNT_ORIGIN,
+        },
         options?.fallbackAccount
       ),
     path,

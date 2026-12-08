@@ -2,7 +2,7 @@
  * Runs the real reader, Dialog and SandboxedMarkdown. Only Electron/platform
  * bridges, header/buttons and Markdown mention filters are replaced in this
  * standalone harness. No account, repository credentials or external requests.
- * Run: yarn compile:prod && node script/check-issue-reader-layout.mjs
+ * Run: npm run compile:prod && node script/check-issue-reader-layout.mjs
  */
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -115,6 +115,7 @@ try {
       '../../lib/format-date': { formatDate: d => d.toISOString() },
       '../../lib/format-relative': { formatRelative: () => 'recently' },
       '../../models/formatting-preferences': { getPreferAbsoluteDates: () => false },
+      '../../models/repository': { getNonForkGitHubRepository: repository => repository.gitHubRepository },
       'path': { join: () => '/markdown.css' },
       'fs/promises': { readFile: async () => markdownCSS },
       '../../lib/markdown-filters/node-filter': { buildCustomMarkDownNodeFilterPipe: () => [] },
@@ -144,11 +145,11 @@ try {
     };
     window.fetchFixture = async () => window.fixture;
     window.readerClosed = false;
-    window.renderReader = (number = 42, hash = 'repo-a') => {
+    window.renderReader = (number = 42, hash = 'repo-a', login = 'reader') => {
       const {DialogStackContext} = load('dialog');
       const {IssueDetailDialog} = load('reader');
       ReactDOM.render(React.createElement(DialogStackContext.Provider, {value:{isTopMost:true}},
-        React.createElement(IssueDetailDialog, {repository:{hash, fullName:'owner/repository',htmlURL:'https://example.invalid/repo'}, issueNumber:number,
+        React.createElement(IssueDetailDialog, {repository:{id:1, login, gitHubRepository:{hash, fullName:'owner/repository',htmlURL:'https://example.invalid/repo'}}, issueNumber:number,
           dispatcher:{fetchIssueDetails:(...args) => window.fetchFixture(...args), openInBrowser:noop, showFoldout:noop},
           emoji:new Map(), underlineLinks:true,
           onDismissed:() => { window.readerClosed = true; ReactDOM.unmountComponentAtNode(document.getElementById('app')); }
@@ -313,6 +314,27 @@ try {
   assert.equal(
     await page.locator('.issue-detail-title').innerText(),
     'NEW REPOSITORY ISSUE'
+  )
+  // Reassigning this same issue to another account must invalidate old data too.
+  await page.evaluate(() => {
+    window.fetchFixture = () =>
+      new Promise(resolve => {
+        window.resolveOldAccount = resolve
+      })
+    window.renderReader(1, 'new-repository', 'old-account')
+  })
+  await page.evaluate(() => {
+    window.fetchFixture = async () => ({
+      ...window.fixture,
+      issue: { ...window.fixture.issue, title: 'NEW ACCOUNT ISSUE' },
+    })
+    window.renderReader(1, 'new-repository', 'new-account')
+  })
+  await page.getByText('NEW ACCOUNT ISSUE', { exact: true }).waitFor()
+  await page.evaluate(() => window.resolveOldAccount(window.fixture))
+  assert.equal(
+    await page.locator('.issue-detail-title').innerText(),
+    'NEW ACCOUNT ISSUE'
   )
   await content.focus()
   await page.waitForTimeout(300)

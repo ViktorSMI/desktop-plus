@@ -35,6 +35,10 @@ import { computeBundleHashSync } from '../app/src/lib/compute-bundle-hash'
 import { rename } from 'fs/promises'
 import { join } from 'path'
 import { assertNonNullable } from '../app/src/lib/fatal-error'
+import {
+  ForkRepository,
+  getWindowsUpdateVersion,
+} from '../app/src/lib/updates/fork-release'
 
 import { packageAppImage } from './package-appimage'
 import { packageDebian, packageTransitionalDebian } from './package-debian'
@@ -108,11 +112,17 @@ function packageWindows() {
   const iconUrl = 'https://desktop.githubusercontent.com/app-icon.ico'
 
   const nugetPkgName = getWindowsIdentifierName()
+  const isForkUpdatePackage =
+    process.env.DESKTOP_FORK_UPDATES === '1' &&
+    process.env.GITHUB_REPOSITORY === ForkRepository
+  const packageVersion = isForkUpdatePackage
+    ? getWindowsUpdateVersion(getVersion())
+    : getSemverCompatibleVersion()
   const options: electronInstaller.Options = {
     name: nugetPkgName,
     appDirectory: distPath,
     outputDirectory: outputDir,
-    version: getSemverCompatibleVersion(),
+    version: packageVersion,
     description: productName, // Required by SignPath
     authors: getCompanyName(),
     iconUrl: iconUrl,
@@ -165,8 +175,10 @@ function packageWindows() {
       const releasesFileNames = new Map<string, string>()
 
       for (const kind of shouldMakeDelta() ? ['full', 'delta'] : ['full']) {
-        const fromName = `${getWindowsIdentifierName()}-${getSemverCompatibleVersion()}-${kind}.nupkg`
-        const toName = getWindowsReleaseNugetPackageName(arch, kind)
+        const fromName = `${getWindowsIdentifierName()}-${packageVersion}-${kind}.nupkg`
+        const toName = isForkUpdatePackage
+          ? `${getWindowsIdentifierName()}-v${getVersion()}-${arch}-${kind}.nupkg`
+          : getWindowsReleaseNugetPackageName(arch, kind)
         const from = join(outputDir, fromName)
         const to = join(outputDir, toName)
 

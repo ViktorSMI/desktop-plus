@@ -85,6 +85,9 @@ export type RequestChannels = {
   'unmaximize-window': () => void
   'close-window': () => void
   'set-title-bar-overlay-height': (height: number) => void
+  'fork-update-manual': (
+    update: import('./updates/fork-release').IManualForkUpdate
+  ) => void
   'auto-updater-error': (error: Error) => void
   'auto-updater-checking-for-update': () => void
   'auto-updater-update-available': () => void

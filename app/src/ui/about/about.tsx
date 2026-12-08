@@ -91,6 +91,13 @@ class UpdateInfo extends React.Component<IUpdateInfoProps> {
  */
 export class About extends React.Component<IAboutProps> {
   private get canCheckForUpdates() {
+    if (
+      __FORK_UPDATES_ENABLED__ ||
+      __UPDATES_URL__.startsWith('http://127.0.0.1:')
+    ) {
+      return true
+    }
+
     if (!__WIN32__) {
       return false
     }
@@ -117,6 +124,8 @@ export class About extends React.Component<IAboutProps> {
             </Button>
           </Row>
         )
+      case UpdateStatus.UpdateError:
+      case UpdateStatus.ManualUpdateAvailable:
       case UpdateStatus.UpdateNotAvailable:
       case UpdateStatus.CheckingForUpdates:
       case UpdateStatus.UpdateAvailable:
@@ -148,7 +157,7 @@ export class About extends React.Component<IAboutProps> {
   }
 
   private renderUpdateDetails() {
-    if (__LINUX__) {
+    if (__LINUX__ && !__FORK_UPDATES_ENABLED__) {
       return (
         <p>
           Please visit the Desktop Plus release page for release notes and to
@@ -201,6 +210,26 @@ export class About extends React.Component<IAboutProps> {
         return (
           <UpdateInfo message="An update has been downloaded and is ready to be installed." />
         )
+      case UpdateStatus.UpdateError:
+        return (
+          <UpdateInfo message="Unable to check or install updates. Try again later." />
+        )
+      case UpdateStatus.ManualUpdateAvailable: {
+        const update = this.props.updateState.manualUpdate
+        return update === undefined ? null : (
+          <UpdateInfo
+            message={`Desktop Plus ${update.version} is available. ${update.reason}`}
+            richMessage={
+              <p>
+                {update.reason}{' '}
+                <LinkButton uri={update.url}>
+                  Download {update.version}
+                </LinkButton>
+              </p>
+            }
+          />
+        )
+      }
       case UpdateStatus.UpdateNotChecked:
         return null
       default:

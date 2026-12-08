@@ -1,5 +1,8 @@
+import { ActionsRunDialog } from './actions/actions-run-dialog'
+import { CommitActionsDialog } from './actions/commit-actions-dialog'
 import * as React from 'react'
 import * as Path from 'path'
+import { IssueDetailDialog } from './branches/issue-detail-dialog'
 
 import { TransitionGroup, CSSTransition } from 'react-transition-group'
 import {
@@ -378,7 +381,8 @@ export class App extends React.Component<IAppProps, IAppState> {
 
       if (
         !(__RELEASE_CHANNEL__ === 'development') &&
-        status === UpdateStatus.UpdateReady
+        (status === UpdateStatus.UpdateReady ||
+          status === UpdateStatus.ManualUpdateAvailable)
       ) {
         this.props.dispatcher.setUpdateBannerVisibility(true)
       }
@@ -444,7 +448,12 @@ export class App extends React.Component<IAppProps, IAppState> {
       __RELEASE_CHANNEL__ !== 'test'
     ) {
       setInterval(() => this.checkForUpdates(true), UpdateCheckInterval)
-      this.checkForUpdates(true)
+      // Allow Squirrel's first-run installer lock to clear before checking.
+      if (__FORK_UPDATES_ENABLED__) {
+        setTimeout(() => this.checkForUpdates(true), 60000)
+      } else {
+        this.checkForUpdates(true)
+      }
     } else if (await updateStore.isUpdateShowcase()) {
       // The only purpose of this call is so we can see the showcase on dev/test
       // env. Prod and beta environment will trigger this during automatic check
@@ -715,12 +724,11 @@ export class App extends React.Component<IAppProps, IAppState> {
     inBackground: boolean,
     skipGuidCheck: boolean = false
   ) {
-    if (__LINUX__ || __RELEASE_CHANNEL__ === 'development') {
-      return
-    }
-
-    // macOS builds are ad-hoc signed, so Squirrel.Mac can't apply updates
-    if (!__WIN32__) {
+    if (
+      !__FORK_UPDATES_ENABLED__ &&
+      !__UPDATES_URL__.startsWith('http://127.0.0.1:') &&
+      (__LINUX__ || !__WIN32__ || __RELEASE_CHANNEL__ === 'development')
+    ) {
       return
     }
 
@@ -2507,6 +2515,7 @@ export class App extends React.Component<IAppProps, IAppState> {
             dispatcher={this.props.dispatcher}
             repository={popup.repository}
             upstreamBranch={popup.upstreamBranch}
+            remoteRequest={popup.remoteRequest}
             askForConfirmationOnForcePush={askForConfirmationOnForcePush}
             onDismissed={onPopupDismissedFn}
           />
@@ -2814,6 +2823,38 @@ export class App extends React.Component<IAppProps, IAppState> {
             signOffCommits={repositoryState.signOffCommits}
             allowEmptyCommit={repositoryState.allowEmptyCommit}
             onUpdateCommitOptions={this.onUpdateCommitOptions}
+          />
+        )
+      case PopupType.CommitActions:
+        return (
+          <CommitActionsDialog
+            target={popup.target}
+            sha={popup.sha}
+            reader={this.props.dispatcher}
+            onDismissed={onPopupDismissedFn}
+          />
+        )
+      case PopupType.ActionsRun:
+        return (
+          <ActionsRunDialog
+            key={`actions-${popup.target.endpoint}-${popup.target.owner}-${popup.target.name}-${popup.target.login}-${popup.runId}`}
+            target={popup.target}
+            runId={popup.runId}
+            reader={this.props.dispatcher}
+            onDismissed={onPopupDismissedFn}
+            onBack={this.onBackToActions}
+          />
+        )
+      case PopupType.IssueDetail:
+        return (
+          <IssueDetailDialog
+            key={`issue-${popup.repository.id}-${popup.issueNumber}`}
+            repository={popup.repository}
+            issueNumber={popup.issueNumber}
+            dispatcher={this.props.dispatcher}
+            emoji={this.state.emoji}
+            underlineLinks={this.state.underlineLinks}
+            onDismissed={onPopupDismissedFn}
           />
         )
       case PopupType.MultiCommitOperation: {
@@ -4333,6 +4374,9 @@ export class App extends React.Component<IAppProps, IAppState> {
           isAssistedCommitRepositoryLocked(state.changesState.assistedCommit) ||
           isRepositoryAffectedByAssistedCommit(selection.repository.path)
         }
+        syncRemotes={
+          selection.repository.workflowPreferences.syncRemotes === true
+        }
         progress={progress}
         tipState={tip.kind}
         pullWithRebase={pullWithRebase}
@@ -4342,7 +4386,6 @@ export class App extends React.Component<IAppProps, IAppState> {
           this.state.currentOnboardingTutorialStep === TutorialStep.PushBranch
         }
         isDropdownOpen={isDropdownOpen}
-        askForConfirmationOnForcePush={this.state.askForConfirmationOnForcePush}
         onDropdownStateChanged={this.onPushPullDropdownStateChanged}
         enableFocusTrap={enableFocusTrap}
         pushPullButtonWidth={this.state.pushPullButtonWidth}
@@ -4473,6 +4516,7 @@ export class App extends React.Component<IAppProps, IAppState> {
         emoji={this.state.emoji}
         enableFocusTrap={enableFocusTrap}
         underlineLinks={this.state.underlineLinks}
+        issuesStore={this.props.issuesStore}
       />
     )
   }
@@ -4757,6 +4801,11 @@ export class App extends React.Component<IAppProps, IAppState> {
         signInState={this.state.signInState}
       />
     )
+  }
+
+  private onBackToActions = () => {
+    this.props.dispatcher.closePopup()
+    this.props.dispatcher.showFoldout({ type: FoldoutType.Branch })
   }
 
   public render() {

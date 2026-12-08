@@ -1,8 +1,10 @@
+import { IActionsTarget } from './actions'
 import {
   Repository,
   RepositoryWithGitHubRepository,
   RepositoryWithForkedGitHubRepository,
 } from './repository'
+import { IRemoteForcePushRequest } from './remote-force-push'
 import { PullRequest } from './pull-request'
 import { Branch } from './branch'
 import { ReleaseNote, ReleaseSummary } from './release-notes'
@@ -111,6 +113,9 @@ export enum PopupType {
   InstallingUpdate = 'InstallingUpdate',
   TestNotifications = 'TestNotifications',
   PullRequestComment = 'PullRequestComment',
+  IssueDetail = 'IssueDetail',
+  ActionsRun = 'ActionsRun',
+  CommitActions = 'CommitActions',
   UnknownAuthors = 'UnknownAuthors',
   TestIcons = 'TestIcons',
   ConfirmRestart = 'ConfirmRestart',
@@ -154,6 +159,8 @@ interface IBasePopup {
 }
 
 export type PopupDetail =
+  | { type: PopupType.CommitActions; target: IActionsTarget; sha: string }
+  | { type: PopupType.ActionsRun; target: IActionsTarget; runId: number }
   | {
       type: PopupType.RepositoryAccount
       repository: RepositoryWithGitHubRepository
@@ -167,6 +174,11 @@ export type PopupDetail =
       onComplete: (clearAssignments: boolean | undefined) => void
     }
   | { type: PopupType.ManageAccountRepositories; account: Account }
+  | {
+      type: PopupType.IssueDetail
+      repository: RepositoryWithGitHubRepository
+      issueNumber: number
+    }
   | { type: PopupType.RenameBranch; repository: Repository; branch: Branch }
   | {
       type: PopupType.CantDeleteCurrentBranch
@@ -329,6 +341,7 @@ export type PopupDetail =
       type: PopupType.ConfirmForcePush
       repository: Repository
       upstreamBranch: string
+      remoteRequest?: IRemoteForcePushRequest
     }
   | {
       type: PopupType.StashAndSwitchBranch

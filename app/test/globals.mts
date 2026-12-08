@@ -16,6 +16,7 @@ Object.assign(globalThis, {
   __UPDATES_URL__: '',
   __CHANGELOG_URL__:
     'https://central.github.com/deployments/desktop/desktop/changelog.json',
+  __FORK_UPDATES_ENABLED__: false,
   __SHA__: 'test',
   __DARWIN__: process.platform === 'darwin',
   __WIN32__: process.platform === 'win32',

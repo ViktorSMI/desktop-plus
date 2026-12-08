@@ -30,9 +30,11 @@ import { Emoji } from '../../lib/emoji'
 import { enableAccessibleListToolTips } from '../../lib/feature-flag'
 import { TooltippedContent } from '../lib/tooltipped-content'
 import { formatDate } from '../../lib/format-date'
+import { CommitActionsStatus, OpenCommitActions } from './commit-actions-status'
 
 interface ICommitProps {
   readonly gitHubRepository: GitHubRepository | null
+  readonly assignedLogin?: string | null
   readonly commit: Commit
   readonly selectedCommits: ReadonlyArray<Commit>
   readonly emoji: Map<string, Emoji>
@@ -52,6 +54,7 @@ interface ICommitProps {
   readonly disableSquashing?: boolean
   readonly unpushedIndicatorTitle?: string
   readonly accounts: ReadonlyArray<Account>
+  readonly onOpenActions?: OpenCommitActions
   readonly dragSourceBranch?: Branch
   readonly preferAbsoluteDates: boolean
   /**
@@ -219,10 +222,21 @@ export class CommitListItem extends React.PureComponent<
     const tagIndicator = renderCommitListItemTags(this.props.commit.tags)
     const unpushedIndicator = this.renderUnpushedIndicator()
 
-    if (tagIndicator || unpushedIndicator) {
+    if (
+      tagIndicator ||
+      unpushedIndicator ||
+      this.props.gitHubRepository !== null
+    ) {
       return (
         <div className="commit-indicators">
           {tagIndicator}
+          <CommitActionsStatus
+            gitHubRepository={this.props.gitHubRepository}
+            assignedLogin={this.props.assignedLogin}
+            accounts={this.props.accounts}
+            sha={this.props.commit.sha}
+            onOpenActions={this.props.onOpenActions}
+          />
           {unpushedIndicator}
         </div>
       )

@@ -564,6 +564,15 @@ export interface IAPIIssue {
   readonly title: string
   readonly state: 'open' | 'closed'
   readonly updated_at: string
+  readonly created_at: string
+  readonly body: string | null
+  readonly user: IAPIIdentity
+  readonly html_url: string
+}
+
+export interface IAPIIssueDetails {
+  readonly issue: IAPIIssue
+  readonly comments: ReadonlyArray<IAPIComment>
 }
 
 /** The combined state of a ref. */
@@ -1197,13 +1206,40 @@ export interface IGitLabAPIIssue {
   readonly title: string
   readonly state: 'opened' | 'closed'
   readonly updated_at: string
+  readonly created_at: string
+  readonly description: string | null
+  readonly author: IGitLabAPIIdentity
+  readonly web_url: string
 }
+
+interface IGitLabAPINote {
+  readonly id: number
+  readonly body: string
+  readonly author: IGitLabAPIIdentity
+  readonly created_at: string
+  readonly system: boolean
+}
+
 function toIAPIIssueFromGitLab(issue: IGitLabAPIIssue): IAPIIssue {
   return {
     number: issue.iid,
     title: issue.title,
     state: issue.state === 'opened' ? 'open' : 'closed',
     updated_at: issue.updated_at,
+    created_at: issue.created_at,
+    body: issue.description,
+    user: toIAPIIdentityFromGitLab(issue.author),
+    html_url: issue.web_url,
+  }
+}
+
+function toIAPICommentFromGitLab(note: IGitLabAPINote): IAPIComment {
+  return {
+    id: note.id,
+    body: note.body,
+    html_url: '',
+    user: toIAPIIdentityFromGitLab(note.author),
+    created_at: note.created_at,
   }
 }
 
@@ -1383,6 +1419,10 @@ interface IForgejoAPIIssue {
   readonly title: string
   readonly state: 'open' | 'closed'
   readonly updated_at: string
+  readonly created_at: string
+  readonly body: string | null
+  readonly user: IForgejoAPIIdentity
+  readonly html_url: string
 }
 function toIAPIIssueFromForgejo(issue: IForgejoAPIIssue): IAPIIssue {
   return {
@@ -1390,6 +1430,10 @@ function toIAPIIssueFromForgejo(issue: IForgejoAPIIssue): IAPIIssue {
     title: issue.title,
     state: issue.state,
     updated_at: issue.updated_at,
+    created_at: issue.created_at,
+    body: issue.body,
+    user: toIAPIIdentityFromForgejo(issue.user),
+    html_url: issue.html_url,
   }
 }
 
@@ -2068,11 +2112,32 @@ export class API {
     try {
       const issues = await this.fetchAll<IAPIIssue>(url)
 
-      // PRs are issues! But we only want Really Seriously Issues.
-      return issues.filter((i: any) => !i.pullRequest)
+      // GitHub's issues endpoint also returns pull requests.
+      return issues.filter((i: any) => !i.pull_request && !i.pullRequest)
     } catch (e) {
       log.warn(`fetchIssues: failed for repository ${owner}/${name}`, e)
       throw e
+    }
+  }
+
+  /** Fetch a single issue in the given repository. */
+  public async fetchIssue(
+    owner: string,
+    name: string,
+    issueNumber: string
+  ): Promise<IAPIIssue | null> {
+    try {
+      const path = `repos/${owner}/${name}/issues/${issueNumber}`
+      const response = await this.ghRequest('GET', path)
+
+      if (response.status === HttpStatusCode.NotFound) {
+        return null
+      }
+
+      return await parsedResponse<IAPIIssue>(response)
+    } catch (e) {
+      log.warn(`fetchIssue: failed for ${owner}/${name}#${issueNumber}`, e)
+      return null
     }
   }
 
@@ -2266,8 +2331,7 @@ export class API {
   ) {
     try {
       const path = `/repos/${owner}/${name}/issues/${issueNumber}/comments`
-      const response = await this.ghRequest('GET', path)
-      return await parsedResponse<IAPIComment[]>(response)
+      return Array.from(await this.fetchAll<IAPIComment>(path))
     } catch (e) {
       log.debug(
         `failed fetching issue comments for ${owner}/${name}/issues/${issueNumber}`,
@@ -2777,7 +2841,7 @@ export class API {
    * Make an authenticated request to the client's endpoint with its token.
    * Used for GitHub API requests.
    */
-  private async ghRequest(
+  protected async ghRequest(
     method: HTTPMethod,
     path: string,
     options: {
@@ -4193,6 +4257,53 @@ export class GitLabAPI extends API {
     }
   }
 
+  public override async fetchIssue(
+    owner: string,
+    name: string,
+    issueNumber: string
+  ): Promise<IAPIIssue | null> {
+    const projectPath = encodeURIComponent(`${owner}/${name}`)
+
+    try {
+      const response = await this.request(
+        this.endpoint,
+        'GET',
+        `projects/${projectPath}/issues/${issueNumber}`
+      )
+
+      if (response.status === HttpStatusCode.NotFound) {
+        return null
+      }
+
+      return toIAPIIssueFromGitLab(
+        await parsedResponse<IGitLabAPIIssue>(response)
+      )
+    } catch (e) {
+      log.warn(`fetchIssue: failed for ${owner}/${name}#${issueNumber}`, e)
+      return null
+    }
+  }
+
+  public override async fetchIssueComments(
+    owner: string,
+    name: string,
+    issueNumber: string
+  ): Promise<IAPIComment[]> {
+    const projectPath = encodeURIComponent(`${owner}/${name}`)
+    const path = `projects/${projectPath}/issues/${issueNumber}/notes`
+
+    try {
+      const notes = await this.fetchAll<IGitLabAPINote>(path)
+      return notes.filter(note => !note.system).map(toIAPICommentFromGitLab)
+    } catch (e) {
+      log.debug(
+        `failed fetching issue comments for ${owner}/${name}/issues/${issueNumber}`,
+        e
+      )
+      return []
+    }
+  }
+
   public override async fetchCombinedRefStatus(): Promise<IAPIRefStatus | null> {
     return null
   }
@@ -4720,6 +4831,24 @@ export class ForgejoAPI extends API {
  * only the provider identity differs.
  */
 export class GiteaAPI extends ForgejoAPI {
+  /** Read-only Actions API, using this account's existing token refresh lock. */
+  public async fetchActionsResource(path: string): Promise<Response> {
+    const match =
+      /^repos\/([^/]+)\/([^/]+)\/actions\/runs(?:\/[1-9]\d*(?:\/(?:attempts\/[1-9]\d*\/)?jobs)?)?(?:\?[^#]*)?$/.exec(
+        path
+      )
+    if (
+      match === null ||
+      match.slice(1).some(part => {
+        const decoded = decodeURIComponent(part)
+        return decoded === '.' || decoded === '..' || /[\/\\?#]/.test(decoded)
+      })
+    ) {
+      throw new Error('Invalid read-only Gitea Actions path')
+    }
+    return this.ghRequest('GET', path, { reloadCache: true })
+  }
+
   protected override get apiType(): RegisteredApiType {
     return 'gitea'
   }

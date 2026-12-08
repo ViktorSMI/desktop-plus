@@ -5,6 +5,7 @@ import { FetchProgressParser, executionOptionsWithProgress } from '../progress'
 import { IRemote } from '../../models/remote'
 import { ITrackingBranch } from '../../models/branch'
 import { envForRemoteOperation } from './environment'
+import { getRemoteAccountLogin } from '../remote-account-preference'
 
 async function getFetchArgs(
   remote: string,
@@ -45,7 +46,10 @@ export async function fetch(
 ): Promise<void> {
   let opts: IGitStringExecutionOptions = {
     successExitCodes: new Set([0]),
-    env: await envForRemoteOperation(remote.url),
+    env: await envForRemoteOperation(
+      remote.url,
+      getRemoteAccountLogin(repository.path, remote.name)
+    ),
   }
 
   if (progressCallback) {
@@ -101,7 +105,10 @@ export async function fetchRefspec(
     'fetchRefspec',
     {
       successExitCodes: new Set([0, 128]),
-      env: await envForRemoteOperation(remote.url),
+      env: await envForRemoteOperation(
+        remote.url,
+        getRemoteAccountLogin(repository.path, remote.name)
+      ),
     }
   )
 }

@@ -1,3 +1,7 @@
+import { GitHubRepository } from '../../models/github-repository'
+import { createActionsClient } from '../../lib/actions-client'
+import { CommitActionsClient } from '../../lib/commit-actions-client'
+import { ActionsRunFilter, IActionsTarget } from '../../models/actions'
 import { Disposable } from 'event-kit'
 
 import {
@@ -8,6 +12,7 @@ import {
   IAPIRepoRuleset,
   getDotComAPIEndpoint,
   IAPICreatePushProtectionBypassResponse,
+  IAPIIssueDetails,
 } from '../../lib/api'
 import { shell } from '../../lib/app-shell'
 import {
@@ -78,10 +83,10 @@ import { ICopilotAssistedCommitRequest } from '../../models/copilot-assisted-com
 import { AssistedCommitRunOutcome } from '../../models/assisted-commit-run'
 import { DiffSelection, ImageDiffType, ITextDiff } from '../../models/diff'
 import { FetchType } from '../../models/fetch'
-import { GitHubRepository } from '../../models/github-repository'
 import { ManualConflictResolution } from '../../models/manual-conflict-resolution'
 import { Popup, PopupType } from '../../models/popup'
 import { IRemote } from '../../models/remote'
+import { IRemoteForcePushRequest } from '../../models/remote-force-push'
 import {
   PullRequest,
   PullRequestSuggestedNextAction,
@@ -910,12 +915,56 @@ export class Dispatcher {
     return this.appStore._push(repository)
   }
 
+  /** Synchronize the current branch across the repository's two user remotes. */
+  public syncRemotes(repository: Repository): Promise<void> {
+    return this.appStore._syncRemotes(repository)
+  }
+
+  /** Push the current branch to one remote without changing its upstream. */
+  /** Always confirm the exact remote and commit pair, independently of preferences. */
+  public async confirmForcePushToRemote(
+    repository: Repository,
+    remote: IRemote
+  ) {
+    const remoteRequest = await this.appStore._prepareForcePushToRemote(
+      repository,
+      remote
+    )
+    await this.closeFoldout(FoldoutType.Branch)
+    await this.showPopup({
+      type: PopupType.ConfirmForcePush,
+      repository,
+      upstreamBranch: `${remoteRequest.remote.name}/${remoteRequest.branchName}`,
+      remoteRequest,
+    })
+  }
+
+  public async forcePushToRemote(
+    repository: Repository,
+    request: IRemoteForcePushRequest
+  ) {
+    try {
+      await this.appStore._forcePushToRemote(repository, request)
+    } catch (error) {
+      // No generic Push retry: it could resolve to another remote or a newer lease.
+      await this.postError(error)
+    }
+  }
+
   private pushWithOptions(repository: Repository, options?: PushOptions) {
     if (options !== undefined && options.forceWithLease) {
       this.dropCurrentBranchFromForcePushList(repository)
     }
 
     return this.appStore._push(repository, options)
+  }
+
+  /** Pull the same-named branch from one remote without changing upstream. */
+  public pullFromRemote(
+    repository: Repository,
+    remote: IRemote
+  ): Promise<void> {
+    return this.appStore._pullFromRemote(repository, remote)
   }
 
   /** Pull the current branch. */
@@ -960,6 +1009,15 @@ export class Dispatcher {
   /** Fetch all refs for the repository */
   public fetch(repository: Repository, fetchType: FetchType): Promise<void> {
     return this.appStore._fetch(repository, fetchType)
+  }
+
+  /** Fetch refs from one specific remote. */
+  public fetchRemote(
+    repository: Repository,
+    remote: IRemote,
+    fetchType: FetchType
+  ): Promise<void> {
+    return this.appStore._fetchRemote(repository, remote, fetchType)
   }
 
   /** Publish the repository to GitHub with the given properties. */
@@ -1488,6 +1546,64 @@ export class Dispatcher {
     return this.appStore._refreshIssues(repository)
   }
 
+  private actionsAccount(target: IActionsTarget) {
+    const account = this.getAccounts().find(
+      a =>
+        a.endpoint === target.endpoint &&
+        a.login === target.login &&
+        (target.provider === 'gitea'
+          ? a.apiType === 'gitea'
+          : a.apiType === 'dotcom' || a.apiType === 'enterprise')
+    )
+    if (account === undefined) {
+      throw new Error('The selected Actions account is no longer signed in')
+    }
+    return account
+  }
+
+  private actionsClient(target: IActionsTarget) {
+    return createActionsClient(this.actionsAccount(target), target)
+  }
+
+  public async fetchCommitActionsRuns(target: IActionsTarget, sha: string) {
+    const account = this.actionsAccount(target)
+    const client = new CommitActionsClient(
+      account.endpoint,
+      account.token,
+      account.login
+    )
+    return client.runsForCommit(account, target, sha)
+  }
+
+  public async fetchActionsRuns(
+    target: IActionsTarget,
+    page: number,
+    status: ActionsRunFilter
+  ) {
+    return this.actionsClient(target).runs(target, page, status)
+  }
+
+  public async fetchActionsRun(target: IActionsTarget, id: number) {
+    return this.actionsClient(target).run(target, id)
+  }
+
+  public async fetchActionsJobs(
+    target: IActionsTarget,
+    id: number,
+    attempt: number | null,
+    page: number
+  ) {
+    return this.actionsClient(target).jobs(target, id, attempt, page)
+  }
+
+  /** Fetch an issue body and its comments for read-only viewing. */
+  public fetchIssueDetails(
+    repository: RepositoryWithGitHubRepository,
+    issueNumber: number
+  ): Promise<IAPIIssueDetails | null> {
+    return this.appStore._fetchIssueDetails(repository, issueNumber)
+  }
+
   /** End the Welcome flow. */
   public endWelcomeFlow(): Promise<void> {
     return this.appStore._endWelcomeFlow()
@@ -2000,6 +2116,20 @@ export class Dispatcher {
     return this.appStore._getRemotes(repository)
   }
 
+  /** Compare the current local branch with the same-named branch on a remote. */
+  public getRemoteAheadBehind(
+    repository: Repository,
+    remote: IRemote,
+    branchName: string
+  ): Promise<IAheadBehind | null> {
+    return this.appStore._getRemoteAheadBehind(repository, remote, branchName)
+  }
+
+  /** Lists accounts available for remote-specific authentication. */
+  public getAccounts(): ReadonlyArray<Account> {
+    return this.appStore._getAccounts()
+  }
+
   /**
    * Pushes the current branch to the given remote instead of the one it
    * tracks, optionally making the current branch track the pushed branch.
@@ -2007,7 +2137,7 @@ export class Dispatcher {
   public pushToRemote(
     repository: Repository,
     remote: IRemote,
-    setUpstream: boolean
+    setUpstream = false
   ): Promise<void> {
     return this.appStore._pushToRemote(repository, remote, setUpstream)
   }

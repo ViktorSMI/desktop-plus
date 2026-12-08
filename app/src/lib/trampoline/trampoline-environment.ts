@@ -71,6 +71,15 @@ const trampolineFallbackAccount = new Map<string, IAccountIdentity>()
  */
 export const getTrampolineFallbackAccount = (token: string) =>
   trampolineFallbackAccount.get(token)
+const preferredAccountLogin = new Map<
+  string,
+  { login: string; origin: string }
+>()
+
+export const getPreferredAccountLogin = (token: string, origin: string) => {
+  const preferred = preferredAccountLogin.get(token)
+  return preferred?.origin === origin ? preferred.login : null
+}
 
 export const getTrampolineEnvironmentPath = (trampolineToken: string) =>
   trampolineEnvironmentPath.get(trampolineToken) ?? process.cwd()
@@ -146,6 +155,15 @@ export async function withTrampolineEnv<T>(
       // mistake isn't retained for the duration of the operation.
       const { endpoint, login } = fallbackAccount
       trampolineFallbackAccount.set(token, { endpoint, login })
+    }
+
+    const accountLogin = customEnv?.['DESKTOP_REMOTE_ACCOUNT_LOGIN']
+    const accountOrigin = customEnv?.['DESKTOP_REMOTE_ACCOUNT_ORIGIN']
+    if (accountLogin && accountOrigin) {
+      preferredAccountLogin.set(token, {
+        login: accountLogin,
+        origin: accountOrigin,
+      })
     }
 
     const existingGitEnvConfig =
@@ -245,6 +263,7 @@ export async function withTrampolineEnv<T>(
       isBackgroundTaskEnvironment.delete(token)
       hasRejectedCredentialsForEndpoint.delete(token)
       trampolineEnvironmentPath.delete(token)
+      preferredAccountLogin.delete(token)
       forgetAccountCredentials(token)
       trampolineFallbackAccount.delete(token)
     }

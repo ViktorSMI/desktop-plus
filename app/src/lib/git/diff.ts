@@ -1,6 +1,6 @@
 import * as Path from 'path'
 
-import { getBlobContents } from './show'
+import { getBlobContents, getPartialBlobContents } from './show'
 
 import { Repository } from '../../models/repository'
 import {
@@ -19,11 +19,12 @@ import {
   LineEndingsChange,
   parseLineEndingText,
   ILargeTextDiff,
+  IBinaryDiff,
 } from '../../models/diff'
 
 import { DiffParser } from '../diff-parser'
 import { getOldPathOrDefault } from '../get-old-path'
-import { readFile, writeFile, unlink } from 'fs/promises'
+import { open, readFile, stat, writeFile, unlink } from 'fs/promises'
 import { getTempFilePath } from '../file-system'
 import { forceUnwrap } from '../fatal-error'
 import { git } from './core'
@@ -38,6 +39,7 @@ import { enableImagePreviewsForDDSFiles } from '../feature-flag'
 import { unstageAll } from './reset'
 import { stageFiles } from './update-index'
 import { isAbsolute } from 'path'
+import { createBinaryDiff } from '../binary-diff'
 
 /**
  * V8 has a limit on the size of string it can create (~256MB), and unless we want to
@@ -59,6 +61,20 @@ const MaxReasonableDiffSize = MaxDiffBufferSize / 16 // ~4.375MB in decimal
  * than this, we probably shouldn't attempt it
  */
 const MaxCharactersPerLine = 5000
+
+/**
+ * Maximum number of bytes to load from each side of a binary comparison.
+ *
+ * The renderer only receives compact hunks around actual changes, so this can
+ * be much larger than the old 64 KiB preview without creating a huge React
+ * tree. Files larger than this are clearly marked as partially compared.
+ */
+const MaxBinaryDiffPreviewBytes = 64 * 1024 * 1024
+
+interface IBinaryBufferContents {
+  readonly data: Buffer
+  readonly truncated: boolean
+}
 
 /**
  * Utility function to check whether parsing this buffer is going to cause
@@ -614,6 +630,141 @@ export async function getFilesDiffText(
   return outputString
 }
 
+async function getBlobBinaryContents(
+  repository: Repository,
+  path: string,
+  commitish: string
+): Promise<IBinaryBufferContents | undefined> {
+  const contents = await getPartialBlobContents(
+    repository,
+    commitish,
+    path,
+    MaxBinaryDiffPreviewBytes + 1
+  )
+
+  if (contents === null) {
+    return undefined
+  }
+
+  return {
+    data: contents.subarray(0, MaxBinaryDiffPreviewBytes),
+    truncated: contents.length > MaxBinaryDiffPreviewBytes,
+  }
+}
+
+async function getWorkingDirectoryBinaryContents(
+  repository: Repository,
+  file: FileChange
+): Promise<IBinaryBufferContents> {
+  const fullPath = Path.join(repository.path, file.path)
+  const fileStats = await stat(fullPath)
+  const bytesToRead = Math.min(fileStats.size, MaxBinaryDiffPreviewBytes + 1)
+  const handle = await open(fullPath, 'r')
+
+  try {
+    const buffer = Buffer.alloc(bytesToRead)
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0)
+
+    return {
+      data: buffer.subarray(0, Math.min(bytesRead, MaxBinaryDiffPreviewBytes)),
+      truncated: fileStats.size > MaxBinaryDiffPreviewBytes,
+    }
+  } finally {
+    await handle.close()
+  }
+}
+
+async function getBinaryDiff(
+  repository: Repository,
+  file: FileChange,
+  newestCommitish: string,
+  oldestCommitish: string
+): Promise<IBinaryDiff> {
+  let current: IBinaryBufferContents | undefined = undefined
+  let previous: IBinaryBufferContents | undefined = undefined
+
+  if (file instanceof WorkingDirectoryFileChange) {
+    if (file.status.kind === AppFileStatusKind.Conflicted) {
+      return {
+        kind: DiffType.Binary,
+        hunks: [],
+        changeCount: 0,
+        hunksTruncated: false,
+      }
+    }
+
+    if (file.status.kind !== AppFileStatusKind.Deleted) {
+      current = await getWorkingDirectoryBinaryContents(repository, file)
+    }
+
+    if (
+      file.status.kind !== AppFileStatusKind.New &&
+      file.status.kind !== AppFileStatusKind.Untracked
+    ) {
+      previous = await getBlobBinaryContents(
+        repository,
+        getOldPathOrDefault(file),
+        'HEAD'
+      )
+    }
+  } else {
+    if (file.status.kind !== AppFileStatusKind.Deleted) {
+      current = await getBlobBinaryContents(
+        repository,
+        file.path,
+        newestCommitish
+      )
+    }
+
+    if (
+      file.status.kind !== AppFileStatusKind.New &&
+      file.status.kind !== AppFileStatusKind.Untracked &&
+      file.status.kind !== AppFileStatusKind.Deleted
+    ) {
+      previous = await getBlobBinaryContents(
+        repository,
+        getOldPathOrDefault(file),
+        `${oldestCommitish}^`
+      )
+    }
+
+    if (
+      file instanceof CommittedFileChange &&
+      file.status.kind === AppFileStatusKind.Deleted
+    ) {
+      previous = await getBlobBinaryContents(
+        repository,
+        getOldPathOrDefault(file),
+        file.parentCommitish
+      )
+    }
+  }
+
+  const binaryDiff = createBinaryDiff(
+    previous?.data ?? Buffer.alloc(0),
+    current?.data ?? Buffer.alloc(0)
+  )
+
+  return {
+    kind: DiffType.Binary,
+    previous:
+      previous === undefined
+        ? undefined
+        : {
+            loadedByteLength: previous.data.length,
+            truncated: previous.truncated,
+          },
+    current:
+      current === undefined
+        ? undefined
+        : {
+            loadedByteLength: current.data.length,
+            truncated: current.truncated,
+          },
+    ...binaryDiff,
+  }
+}
+
 async function getImageDiff(
   repository: Repository,
   file: FileChange,
@@ -728,9 +879,7 @@ export async function convertDiff(
   if (diff.isBinary) {
     // some extension we don't know how to parse, never mind
     if (!imageFileExtensions.has(extension)) {
-      return {
-        kind: DiffType.Binary,
-      }
+      return getBinaryDiff(repository, file, newestCommitish, oldestCommitish)
     } else {
       return getImageDiff(repository, file, newestCommitish, oldestCommitish)
     }

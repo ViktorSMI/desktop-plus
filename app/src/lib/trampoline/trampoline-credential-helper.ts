@@ -15,6 +15,7 @@ import {
 import {
   getCredentialUrl,
   getIsBackgroundTaskEnvironment,
+  getPreferredAccountLogin,
   getTrampolineEnvironmentPath,
   getTrampolineFallbackAccount,
   holdCredentialLease,
@@ -153,6 +154,13 @@ async function getCredential(
 ) {
   const credentialUrl = getCredentialUrl(cred)
   const endpoint = `${credentialUrl}`
+  const preferredLogin = getPreferredAccountLogin(token, credentialUrl.origin)
+  if (preferredLogin !== null) {
+    const preferred = (await store.getAll()).find(
+      a => a.login === preferredLogin && isSameOrigin(credentialUrl, a.endpoint)
+    )
+    return preferred && getLeasedCredential(cred, store, token, preferred)
+  }
   const endpointKind = once(() => getEndpointKind(cred, store))
   const existing = matchExistingRepository(
     repositories,

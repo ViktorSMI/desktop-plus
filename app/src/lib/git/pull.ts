@@ -12,6 +12,7 @@ import { PullProgressParser, executionOptionsWithProgress } from '../progress'
 import { IRemote } from '../../models/remote'
 import { envForRemoteOperation } from './environment'
 import { getConfigValue } from './config'
+import { getRemoteAccountLogin } from '../remote-account-preference'
 
 /**
  * Pull from the specified remote.
@@ -38,6 +39,8 @@ export async function pull(
     ) => Promise<'abort' | 'ignore'>
     onTerminalOutputAvailable?: TerminalOutputCallback
     noVerify?: boolean
+    /** Explicit remote branch to merge, without changing branch upstream. */
+    remoteBranch?: string
   }
 ): Promise<void> {
   // Git pull forwards the remote name to its child git fetch without a `--`
@@ -48,7 +51,10 @@ export async function pull(
   }
 
   let opts: IGitStringExecutionOptions = {
-    env: await envForRemoteOperation(remote.url),
+    env: await envForRemoteOperation(
+      remote.url,
+      getRemoteAccountLogin(repository.path, remote.name)
+    ),
     // git pull triggers merge or rebase hooks depending on config, instead of
     // trying to check pull.rebase and friends we'll just intercept all possible
     // hooks that could be run as part of a pull operation.
@@ -109,6 +115,7 @@ export async function pull(
     ...(options?.noVerify ? ['--no-verify'] : []),
     '--',
     remote.name,
+    ...(options?.remoteBranch ? [options.remoteBranch] : []),
   ]
 
   await git(args, repository.path, 'pull', opts)

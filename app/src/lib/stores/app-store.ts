@@ -122,9 +122,17 @@ import {
 } from '../../models/pull-request'
 import {
   forkPullRequestRemoteName,
+  ForkedRemotePrefix,
   IRemote,
   remoteEquals,
 } from '../../models/remote'
+import { IRemoteForcePushRequest } from '../../models/remote-force-push'
+import { clearRemoteAccountLogin } from '../remote-account-preference'
+import { fetch as fetchRepo } from '../git/fetch'
+import {
+  prepareRemoteForcePush,
+  forcePushToRemote,
+} from '../git/remote-force-push'
 import {
   ILocalRepositoryState,
   nameOf,
@@ -213,6 +221,7 @@ import {
   getEndpointForRepository,
   IAPIFullRepository,
   IAPIComment,
+  IAPIIssueDetails,
   IAPIRepoRuleset,
   IAPICreatePushProtectionBypassResponse,
 } from '../api'
@@ -304,6 +313,8 @@ import {
   GitResetMode,
   reset,
   getBranchAheadBehind,
+  getAheadBehind,
+  revSymmetricDifference,
   getRebaseInternalState,
   isMergeHeadSet,
   isSquashMsgSet,
@@ -3128,6 +3139,36 @@ export class AppStore extends TypedBaseStore<IAppState> {
     } catch (e) {
       log.warn(`Unable to fetch issues for ${gitHubRepository.fullName}`, e)
     }
+  }
+
+  public async _fetchIssueDetails(
+    localRepository: RepositoryWithGitHubRepository,
+    issueNumber: number
+  ): Promise<IAPIIssueDetails | null> {
+    const account = getAccountForRepository(this.accounts, localRepository)
+    const repository = getNonForkGitHubRepository(localRepository)
+    if (account === null || account.endpoint !== repository.endpoint) {
+      return null
+    }
+
+    const api = API.fromAccount(account)
+    const issue = await api.fetchIssue(
+      repository.owner.login,
+      repository.name,
+      issueNumber.toString()
+    )
+
+    if (issue === null) {
+      return null
+    }
+
+    const comments = await api.fetchIssueComments(
+      repository.owner.login,
+      repository.name,
+      issueNumber.toString()
+    )
+
+    return { issue, comments }
   }
 
   private stopBackgroundFetching() {
@@ -7226,7 +7267,7 @@ export class AppStore extends TypedBaseStore<IAppState> {
   public async _pushToRemote(
     repository: Repository,
     remote: IRemote,
-    setUpstream: boolean
+    setUpstream = false
   ): Promise<void> {
     return this.withRefreshedGitHubRepository(repository, repository => {
       return this.performPush(repository, undefined, { remote, setUpstream })
@@ -7271,6 +7312,212 @@ export class AppStore extends TypedBaseStore<IAppState> {
         )
       }
     }
+  }
+
+  public async _syncRemotes(repository: Repository): Promise<void> {
+    return this.withRefreshedGitHubRepository(repository, repository =>
+      this.performSyncRemotes(repository)
+    )
+  }
+
+  private async performSyncRemotes(repository: Repository): Promise<void> {
+    return this.withPushPullFetch(repository, async () => {
+      const gitStore = this.gitStoreCache.get(repository)
+
+      await gitStore.performFailableOperation(async () => {
+        const state = this.repositoryStateCache.get(repository)
+        const tip = state.branchesState.tip
+
+        if (tip.kind !== TipState.Valid) {
+          throw new Error('Check out a local branch before syncing remotes.')
+        }
+
+        const remotes = (await getRemotes(repository)).filter(
+          remote => !remote.name.startsWith(ForkedRemotePrefix)
+        )
+
+        if (remotes.length !== 2) {
+          throw new Error(
+            `Sync both remotes requires exactly two user remotes; found ${remotes.length}.`
+          )
+        }
+
+        const branchName = tip.branch.nameWithoutRemote
+
+        this.updatePushPullFetchProgress(repository, {
+          kind: 'fetch',
+          title: 'Syncing remotes',
+          description: 'Fetching both remotes',
+          value: 0,
+          remote: 'both remotes',
+        })
+
+        // Sync must not continue with stale remote-tracking refs when a fetch
+        // fails. Use the low-level fetch operation here so authentication,
+        // network, and server errors abort before any push can happen.
+        for (let i = 0; i < remotes.length; i++) {
+          const remote = remotes[i]
+          await fetchRepo(
+            repository,
+            remote,
+            progress => {
+              this.updatePushPullFetchProgress(repository, {
+                ...progress,
+                title: 'Syncing remotes',
+                value: (i + progress.value) / remotes.length,
+              })
+            },
+            false
+          )
+        }
+
+        const localRef = branchName
+        const refs = [localRef]
+
+        for (const remote of remotes) {
+          const remoteRef = `${remote.name}/${branchName}`
+          const comparison = await getAheadBehind(
+            repository,
+            revSymmetricDifference(localRef, remoteRef)
+          )
+
+          if (comparison !== null) {
+            refs.push(remoteRef)
+          }
+        }
+
+        let targetRef: string | null = null
+
+        // Pick a tip that already contains all known histories. This safely
+        // handles either remote being newer and also a local merge that already
+        // contains commits created independently on both remotes.
+        for (const candidate of refs) {
+          let containsAll = true
+
+          for (const other of refs) {
+            if (candidate === other) {
+              continue
+            }
+
+            const comparison = await getAheadBehind(
+              repository,
+              revSymmetricDifference(candidate, other)
+            )
+
+            if (comparison === null || comparison.behind > 0) {
+              containsAll = false
+              break
+            }
+          }
+
+          if (containsAll) {
+            targetRef = candidate
+            break
+          }
+        }
+
+        if (targetRef === null) {
+          throw new Error(
+            `The two remotes contain different commits on '${branchName}'. Merge the divergent histories first, then sync again. Nothing was pushed.`
+          )
+        }
+
+        if (targetRef !== localRef) {
+          this.updatePushPullFetchProgress(repository, {
+            kind: 'generic',
+            title: 'Syncing remotes',
+            description: `Fast-forwarding ${branchName}`,
+            value: 0.5,
+          })
+
+          await git(
+            ['merge', '--ff-only', targetRef],
+            repository.path,
+            'syncRemotesFastForward'
+          )
+        }
+
+        for (let i = 0; i < remotes.length; i++) {
+          const remote = remotes[i]
+          let aborted = false
+
+          this.updatePushPullFetchProgress(repository, {
+            kind: 'push',
+            title: 'Syncing remotes',
+            description: `Pushing ${branchName} to ${remote.name}`,
+            value: 0.6 + i * 0.18,
+            remote: remote.name,
+            branch: branchName,
+          })
+
+          await pushRepo(repository, remote, branchName, branchName, null, {
+            onHookFailure: this.onHookFailure(() => (aborted = true)),
+          }).catch(error => (aborted ? undefined : Promise.reject(error)))
+
+          if (aborted) {
+            return true
+          }
+        }
+
+        // Refresh both tracking refs strictly as well. If a server changed
+        // between the initial fetch and push, a normal push will reject rather
+        // than overwrite it; this final fetch leaves the UI on the server truth.
+        for (const remote of remotes) {
+          await fetchRepo(repository, remote, undefined, false)
+        }
+
+        await this._refreshRepository(repository)
+        return true
+      })
+    }).finally(() => this.updatePushPullFetchProgress(repository, null))
+  }
+
+  public async _prepareForcePushToRemote(
+    repository: Repository,
+    remote: IRemote
+  ): Promise<IRemoteForcePushRequest> {
+    this.assertCanForcePush(repository)
+    return prepareRemoteForcePush(repository, remote)
+  }
+
+  private assertCanForcePush(repository: Repository) {
+    const state = this.repositoryStateCache.get(repository)
+    if (
+      state.isPushPullFetchInProgress ||
+      state.checkoutProgress !== null ||
+      state.isCommitting ||
+      state.changesState.conflictState !== null
+    ) {
+      throw new Error(
+        'Finish the current repository operation before force pushing.'
+      )
+    }
+  }
+
+  public async _forcePushToRemote(
+    repository: Repository,
+    request: IRemoteForcePushRequest
+  ): Promise<void> {
+    this.assertCanForcePush(repository)
+    await this.withPushPullFetch(repository, async () => {
+      let aborted = false
+      try {
+        await forcePushToRemote(
+          repository,
+          request,
+          { onHookFailure: this.onHookFailure(() => (aborted = true)) },
+          progress => this.updatePushPullFetchProgress(repository, progress)
+        ).catch(error => (aborted ? undefined : Promise.reject(error)))
+        if (!aborted) {
+          await this.gitStoreCache
+            .get(repository)
+            .fetchRemotes([request.remote], false)
+        }
+      } finally {
+        this.updatePushPullFetchProgress(repository, null)
+        await this._refreshRepository(repository)
+      }
+    })
   }
 
   private getBranchToPush(
@@ -7378,9 +7625,12 @@ export class AppStore extends TypedBaseStore<IAppState> {
       // I'm also adding a non fatal exception if this ever happens
       // so that we can confidently remove this safeguard in a future
       // release.
-      const safeRemote: IRemote = { name: remoteName, url: remote.url }
+      const safeRemote: IRemote = target?.remote ?? {
+        name: remoteName,
+        url: remote.url,
+      }
 
-      if (safeRemote.name !== remote.name) {
+      if (target === undefined && safeRemote.name !== remote.name) {
         sendNonFatalException(
           'remoteNameMismatch',
           new Error('The current remote name differs from the branch remote')
@@ -7448,7 +7698,7 @@ export class AppStore extends TypedBaseStore<IAppState> {
         remote,
         branch.name,
         this.getRemoteBranchToPush(branch, target),
-        gitStore.tagsToPush,
+        target === undefined || target.setUpstream ? gitStore.tagsToPush : null,
         {
           ...options,
           onHookFailure: hookFailure,
@@ -7657,6 +7907,15 @@ export class AppStore extends TypedBaseStore<IAppState> {
     })
   }
 
+  public async _pullFromRemote(
+    repository: Repository,
+    remote: IRemote
+  ): Promise<void> {
+    return this.withRefreshedGitHubRepository(repository, repository => {
+      return this.performPull(repository, true, remote)
+    })
+  }
+
   /**
    * Switch the repository to its default branch and pull it.
    *
@@ -7750,16 +8009,17 @@ export class AppStore extends TypedBaseStore<IAppState> {
   /** This shouldn't be called directly. See `Dispatcher`. */
   private async performPull(
     repository: Repository,
-    allowRetry = true
+    allowRetry = true,
+    remoteOverride?: IRemote
   ): Promise<void> {
     return this.withPushPullFetch(repository, async () => {
       const gitStore = this.gitStoreCache.get(repository)
 
-      if (!gitStore.currentRemote) {
+      if (remoteOverride === undefined && !gitStore.currentRemote) {
         await gitStore.loadRemotes()
       }
 
-      const remote = gitStore.currentRemote
+      const remote = remoteOverride ?? gitStore.currentRemote
 
       if (!remote) {
         throw new Error('The repository has no remotes.')
@@ -7781,23 +8041,30 @@ export class AppStore extends TypedBaseStore<IAppState> {
           `Repo ${repository.name} was in an unknown state (not loaded) when trying to pull. Refreshing repository and trying again.`
         )
         await this._refreshRepository(repository)
-        return this.performPull(repository, false)
+        return this.performPull(repository, false, remoteOverride)
       }
 
       if (tip.kind === TipState.Valid) {
         let mergeBase: string | null = null
         let gitContext: GitErrorContext | undefined = undefined
 
-        if (tip.branch.upstream !== null) {
+        const remoteBranchOverride = remoteOverride
+          ? tip.branch.nameWithoutRemote
+          : undefined
+        const theirBranch = remoteBranchOverride
+          ? `${remote.name}/${remoteBranchOverride}`
+          : tip.branch.upstream
+
+        if (theirBranch !== null) {
           mergeBase = await getMergeBase(
             repository,
             tip.branch.name,
-            tip.branch.upstream
-          )
+            theirBranch
+          ).catch(() => null)
 
           gitContext = {
             kind: 'pull',
-            theirBranch: tip.branch.upstream,
+            theirBranch,
             currentBranch: tip.branch.name,
           }
         } else {
@@ -7834,6 +8101,10 @@ export class AppStore extends TypedBaseStore<IAppState> {
             type: RetryActionType.Pull,
             repository,
           }
+          const failableOptions =
+            remoteOverride === undefined
+              ? { gitContext, retryAction }
+              : { gitContext }
 
           if (gitStore.pullWithRebase) {
             this.statsStore.increment('pullWithRebaseCount')
@@ -7843,21 +8114,19 @@ export class AppStore extends TypedBaseStore<IAppState> {
 
           let aborted = false
           const pullSucceeded = await gitStore
-            .performFailableOperation(
-              async () => {
-                await pullRepo(repository, remote, {
-                  progressCallback: progress => {
-                    this.updatePushPullFetchProgress(repository, {
-                      ...progress,
-                      value: progress.value * pullWeight,
-                    })
-                  },
-                  onHookFailure: this.onHookFailure(() => (aborted = true)),
-                })
-                return true
-              },
-              { gitContext, retryAction }
-            )
+            .performFailableOperation(async () => {
+              await pullRepo(repository, remote, {
+                progressCallback: progress => {
+                  this.updatePushPullFetchProgress(repository, {
+                    ...progress,
+                    value: progress.value * pullWeight,
+                  })
+                },
+                remoteBranch: remoteBranchOverride,
+                onHookFailure: this.onHookFailure(() => (aborted = true)),
+              })
+              return true
+            }, failableOptions)
             .catch(err => (aborted ? false : Promise.reject(err)))
 
           // If the pull failed we shouldn't try to update the remote HEAD
@@ -8530,7 +8799,7 @@ export class AppStore extends TypedBaseStore<IAppState> {
    * Note that this method will not perform the fetch of the specified remote
    * if _any_ fetches or pulls are currently in-progress.
    */
-  private _fetchRemote(
+  public _fetchRemote(
     repository: Repository,
     remote: IRemote,
     fetchType: FetchType
@@ -10512,11 +10781,27 @@ export class AppStore extends TypedBaseStore<IAppState> {
     if (gitStore.defaultRemote?.name === name) {
       await this.repositoryWithRefreshedGitHubRepository(repository)
     }
+    clearRemoteAccountLogin(repository.path, name)
   }
 
   /** This shouldn't be called directly. See `Dispatcher`. */
   public _getRemotes(repository: Repository): Promise<ReadonlyArray<IRemote>> {
     return getRemotes(repository)
+  }
+
+  public _getRemoteAheadBehind(
+    repository: Repository,
+    remote: IRemote,
+    branchName: string
+  ): Promise<IAheadBehind | null> {
+    return getAheadBehind(
+      repository,
+      revSymmetricDifference(branchName, `${remote.name}/${branchName}`)
+    )
+  }
+
+  public _getAccounts(): ReadonlyArray<Account> {
+    return this.accounts.slice()
   }
 
   /** This shouldn't be called directly. See `Dispatcher`. */
@@ -10544,6 +10829,7 @@ export class AppStore extends TypedBaseStore<IAppState> {
   ): Promise<void> {
     const gitStore = this.gitStoreCache.get(repository)
     await gitStore.removeRemote(name)
+    clearRemoteAccountLogin(repository.path, name)
     await this._refreshRepository(repository)
   }
 

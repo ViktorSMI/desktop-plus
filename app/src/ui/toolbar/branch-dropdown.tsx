@@ -34,6 +34,7 @@ import { showContextualMenu } from '../../lib/menu-item'
 import { Emoji } from '../../lib/emoji'
 import { BranchSortOrder } from '../../models/branch-sort-order'
 import { WorktreeEntry } from '../../models/worktree'
+import { IssuesStore } from '../../lib/stores/issues-store'
 
 interface IBranchDropdownProps {
   readonly dispatcher: Dispatcher
@@ -90,6 +91,8 @@ interface IBranchDropdownProps {
   readonly enableFocusTrap: boolean
 
   readonly underlineLinks: boolean
+
+  readonly issuesStore: IssuesStore
 }
 
 /**
@@ -114,6 +117,12 @@ export class BranchDropdown extends React.Component<IBranchDropdownProps> {
     const currentBranch = tip.kind === TipState.Valid ? tip.branch : null
     return (
       <BranchesContainer
+        isRemoteOperationBlocked={
+          repositoryState.isPushPullFetchInProgress ||
+          repositoryState.checkoutProgress !== null ||
+          repositoryState.isCommitting ||
+          repositoryState.changesState.conflictState !== null
+        }
         allBranches={branchesState.allBranches}
         recentBranches={branchesState.recentBranches}
         currentBranch={currentBranch}
@@ -134,6 +143,7 @@ export class BranchDropdown extends React.Component<IBranchDropdownProps> {
         onCheckoutInNewWorktree={this.onCheckoutInNewWorktree}
         onCheckoutPRInNewWorktree={this.onCheckoutPRInNewWorktree}
         underlineLinks={this.props.underlineLinks}
+        issuesStore={this.props.issuesStore}
       />
     )
   }

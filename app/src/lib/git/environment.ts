@@ -73,10 +73,25 @@ export function getFallbackUrlForProxyResolve(
  *                  pointing to another host entirely. Used to resolve which
  *                  proxy (if any) should be used for the operation.
  */
-export async function envForRemoteOperation(remoteUrl: string) {
+export async function envForRemoteOperation(
+  remoteUrl: string,
+  accountLogin?: string | null
+) {
+  let accountOrigin: string | undefined
+  if (accountLogin && /^https:\/\//i.test(remoteUrl)) {
+    try {
+      accountOrigin = new URL(remoteUrl).origin
+    } catch {
+      // Malformed or non-HTTPS remotes cannot opt into account routing.
+    }
+  }
   return {
     ...envForAuthentication(),
     ...(await envForProxy(remoteUrl)),
+    DESKTOP_REMOTE_ACCOUNT_LOGIN: accountOrigin
+      ? accountLogin ?? undefined
+      : undefined,
+    DESKTOP_REMOTE_ACCOUNT_ORIGIN: accountOrigin,
   }
 }
 

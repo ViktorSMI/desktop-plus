@@ -57,7 +57,7 @@ export async function withGitExecutionEnvironment<T>(
         environment => operation({ ...hooksEnv, ...environment }),
         path,
         options?.isBackgroundTask ?? false,
-        hooksEnv,
+        { ...hooksEnv, ...options?.env },
         options?.fallbackAccount
       ),
     path,
